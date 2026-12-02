@@ -246,6 +246,24 @@ Telnet client will then basically act like a simple TCP client. Defaults to true
 Resolves once the connection is ready (analogous to the ```ready``` event).
 Rejects if the timeout is hit.
 
+#### Matching a colored shell prompt
+
+If the server includes ANSI color codes in its prompt, include those codes in
+the `shellPrompt` regular expression. For example, if the server sends
+`[\x1b[33muser@host\x1b[0m]$ ` with `\x1b` representing the ESC
+character, use these connection options:
+
+```js
+{
+  shellPrompt: /\[\x1b\[33muser@host\x1b\[0m\]\$ /,
+  stripControls: false
+}
+```
+
+`\x1b[33m` sets the text color to yellow and `\x1b[0m` resets the
+formatting. Use the codes and spacing sent by your server. Keep `stripControls`
+disabled so the escape sequences are available when the client matches the prompt.
+
 ### connection.exec(data, [options], [callback]) -> Promise
 
 Sends data on the socket (should be a compatible remote host's command if sane information is wanted).
