@@ -105,6 +105,10 @@ function stringToRegex(opts: any): void {
   })
 }
 
+function validTerminalSize(size: number): boolean {
+  return Number.isInteger(size) && size > 0 && size <= 0xffff
+}
+
 export class Telnet extends EventEmitter {
   private dataResolver: any
   private endEmitted = false
@@ -117,6 +121,7 @@ export class Telnet extends EventEmitter {
   private state: TelnetState = null
   private decoder: StringDecoder = null
   private parserDecoder: StringDecoder = null
+  private windowSizeNegotiated = false
 
   constructor() {
     super()
@@ -170,6 +175,7 @@ export class Telnet extends EventEmitter {
       const resolveIt = (): void => { connectionPending = false; resolve() }
 
       Object.assign(this.opts, opts ?? {})
+      this.windowSizeNegotiated = false
       this.opts.initialCtrlC = opts.initialCtrlC && this.opts.initialCTRLC
       this.opts.extSock = opts?.sock ?? this.opts.extSock
       stringToRegex(this.opts)
@@ -448,6 +454,26 @@ export class Telnet extends EventEmitter {
     return this.socket
   }
 
+  setTerminalSize(width: number, height: number): void {
+    if (!validTerminalSize(width) || !validTerminalSize(height))
+      throw new RangeError('Terminal width and height must be integers between 1 and 65535')
+
+    this.opts.terminalWidth = width
+    this.opts.terminalHeight = height
+
+    if (this.windowSizeNegotiated && this.socket?.writable)
+      this.socket.write(Buffer.from(this.windowSizeResponse(), 'hex'))
+  }
+
+  private windowSizeResponse(): string {
+    const dimensions = Buffer.alloc(4)
+    dimensions.writeUInt16BE(this.opts.terminalWidth, 0)
+    dimensions.writeUInt16BE(this.opts.terminalHeight, 2)
+
+    return 'fffa1f' + Array.from(dimensions, byte =>
+      byte === 255 ? 'ffff' : byte.toString(16).padStart(2, '0')).join('') + 'fff0'
+  }
+
   end(): Promise<void> {
     return new Promise(resolve => {
       let timer = setTimeout(() => {
@@ -601,18 +627,23 @@ export class Telnet extends EventEmitter {
     const defaultResponse = negData.toString('hex').replace(/fd/g, 'fc').replace(/fb/g, 'fd')
     let negResp = ''
 
-    if (this.opts.terminalHeight && this.opts.terminalWidth) {
-      for (let i = 0; i < chunkHex.length; i += 6) {
-        let w, h: string
-
+    if (validTerminalSize(this.opts.terminalWidth) && validTerminalSize(this.opts.terminalHeight)) {
+      for (let i = 0; i < negData.length * 2; i += 6) {
         switch (chunkHex.substr(i + 2, 4)) {
           case 'fd18':
             negResp += 'fffb18'
             break
           case 'fd1f':
-            w = this.opts.terminalWidth.toString(16).padStart(4, '0')
-            h = this.opts.terminalHeight.toString(16).padStart(4, '0')
-            negResp += `fffb1ffffa1f${w}${h}fff0`
+            if (!this.windowSizeNegotiated) {
+              this.windowSizeNegotiated = true
+              negResp += 'fffb1f' + this.windowSizeResponse()
+            }
+            break
+          case 'fe1f':
+            if (this.windowSizeNegotiated) {
+              this.windowSizeNegotiated = false
+              negResp += 'fffc1f'
+            }
             break
           default:
             negResp += defaultResponse.substr(i, 6)

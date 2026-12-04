@@ -314,6 +314,10 @@ Waits for and returns the next available data from the host, as a string value, 
 
 Starts an interactive shell session. Returns a duplex stream which can be used to read and write data.
 
+### connection.setTerminalSize(width, height)
+
+Sets the terminal width and height to integers between 1 and 65535. The client sends the new dimensions immediately if the server has negotiated the Telnet Negotiate About Window Size (NAWS) option. To make dimensions available during initial negotiation, call this method before connecting or pass `terminalWidth` and `terminalHeight` to `connect()`.
+
 ### connection.getSocket() -> net.Socket
 
 Returns a duplex stream that can be used for connection hopping. See 'sock' option.
