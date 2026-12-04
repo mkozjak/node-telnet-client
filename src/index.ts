@@ -116,6 +116,7 @@ export class Telnet extends EventEmitter {
   private socket: Socket | null = null
   private state: TelnetState = null
   private decoder: StringDecoder = null
+  private parserDecoder: StringDecoder = null
 
   constructor() {
     super()
@@ -133,8 +134,10 @@ export class Telnet extends EventEmitter {
   }
 
   private pushNextData(data: any): void {
-    if (data instanceof Buffer)
+    if (data instanceof Buffer) {
       data = this.decoder.write(data)
+      if (!data) return
+    }
     else if (data != null)
       data = data.toString()
 
@@ -171,6 +174,8 @@ export class Telnet extends EventEmitter {
       this.opts.extSock = opts?.sock ?? this.opts.extSock
       stringToRegex(this.opts)
       this.decoder = new StringDecoder(this.opts.encoding)
+      this.parserDecoder = new StringDecoder(this.opts.encoding)
+      const eventDecoder = new StringDecoder(this.opts.encoding)
 
       // If socket is provided and in good state, just reuse it.
       if (this.opts.extSock) {
@@ -226,7 +231,11 @@ export class Telnet extends EventEmitter {
         let emitted = false
 
         if (this.state === 'standby' || !this.opts.negotiationMandatory) {
-          this.emit('data', this.opts.newlineReplace ? Buffer.from(this.decode(data), this.opts.encoding) : data)
+          if (this.opts.newlineReplace) {
+            const text = eventDecoder.write(data)
+            if (text) this.emit('data', Buffer.from(this.decode(text), this.opts.encoding))
+          }
+          else this.emit('data', data)
           emitted = true
         }
 
@@ -250,6 +259,9 @@ export class Telnet extends EventEmitter {
 
       this.socket.on('end', () => {
         if (!this.endEmitted) {
+          const remaining = eventDecoder.end()
+          if (remaining) this.emit('data', Buffer.from(this.decode(remaining), this.opts.encoding))
+
           this.endEmitted = true
           this.emit('end')
         }
@@ -378,8 +390,12 @@ export class Telnet extends EventEmitter {
       if (this.socket.writable) {
         let response = ''
         let sendTimer: any
+        const decoder = new StringDecoder(this.opts.encoding)
         const sendHandler = (data: Buffer): void => {
-          response += this.decode(data)
+          const text = decoder.write(data)
+          if (!text) return
+
+          response += this.decode(text)
 
           if (this.opts.waitFor instanceof RegExp) {
             if (this.opts.waitFor.test(response)) {
@@ -403,6 +419,7 @@ export class Telnet extends EventEmitter {
             if (this.opts.sendTimeout) {
               sendTimer = setTimeout(() => {
                 sendTimer = undefined
+                response += this.decode(decoder.end())
 
                 if (response === '') {
                   this.socket.removeListener('data', sendHandler)
@@ -469,7 +486,7 @@ export class Telnet extends EventEmitter {
       this.state = 'getprompt'
 
     if (this.state === 'getprompt') {
-      const stringData = chunk ? this.decoder.write(chunk) : '';
+      const stringData = chunk ? this.parserDecoder.write(chunk) : ''
       const decodedData = this.decode(stringData)
       const promptIndex = search(decodedData, this.opts.shellPrompt)
 
@@ -508,7 +525,10 @@ export class Telnet extends EventEmitter {
         return Buffer.from(this.inputBuffer, this.opts.encoding)
       }
 
-      const stringData = this.decode(chunk)
+      const text = chunk ? this.parserDecoder.write(chunk) : ''
+      if (!text) return null
+
+      const stringData = this.decode(text)
 
       this.inputBuffer += stringData
 
@@ -620,9 +640,7 @@ export class Telnet extends EventEmitter {
       typeof sock._readableState === 'object'
   }
 
-  private decode(chunk: string | Buffer): string {
-    let str: string = chunk instanceof Buffer ? chunk.toString(this.opts.encoding) : chunk as string
-
+  private decode(str: string): string {
     if (this.opts.escapeHandler) {
       str?.replace(/\x1B((\[.*?[a-z])|.)/i, seq => {
         const response = this.opts.escapeHandler(seq)
