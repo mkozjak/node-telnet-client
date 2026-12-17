@@ -38,7 +38,7 @@ describe('stress', () => {
         clearInterval(interval)
         connection.end().finally()
 
-        expect(resp?.length ?? -1).to.equal(2100000)
+        expect(resp?.length ?? -1).to.equal(params.maxBufferLength)
         done()
       }).finally()
     })

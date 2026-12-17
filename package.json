@@ -15,10 +15,6 @@
     "test": "nyc --reporter=html mocha --timeout 3000 --require ts-node/register test/**/*.ts",
     "lint": "eslint 'src/**/*.ts' 'test/**/*.ts'"
   },
-  "dependencies": {
-    "net": "^1.0.2",
-    "stream": "^0.0.2"
-  },
   "devDependencies": {
     "@types/chai": "^4.3.20",
     "@types/mocha": "^10.0.10",

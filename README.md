@@ -233,7 +233,7 @@ of inactivity on the socket.
 Telnet client will then basically act like a simple TCP client. Defaults to true.
 * `execTimeout`: A timeout used to wait for a server reply when the 'exec' method is used. Defaults to 2000 (ms).
 * `sendTimeout`: A timeout used to wait for a server reply when the 'send' method is used. Defaults to 2000 (ms).
-* `maxBufferLength`: Maximum buffer length in bytes which can be filled with response data. Defaults to 1M.
+* `maxBufferLength`: Maximum buffered response length in UTF-16 code units. Defaults to 1,048,576.
 * `terminalWidth`, `terminalHeight`: When set to non-zero values, `telnet-client` will respond to the host command `IAC DO 0x18` (Terminal Type) with `IAC WILL 0x18`, and it will respond to `IAC DO 0x1F` with the given terminal width and height.
 * `newlineReplace`: If provided, incoming line breaks will be normalized to the provided character/string of characters.
 * `escapeHandler`: An optional function that receives escape sequences (either `'0x1B'` and the next non-`[` character, or `'0x1B['` followed by every subsequent character up to and including the first ASCII letter) from the host. The function can either return `null`, which means to take no action, or a string value to be sent to the host as a response.
@@ -285,7 +285,7 @@ Options:
 * `timeout`: Sets the socket to timeout after the specified number of milliseconds
 of inactivity on the socket.
 * `execTimeout`: A timeout used to wait for a server reply when this method is used. Defaults to 'undefined'.
-* `maxBufferLength`: Maximum buffer length in bytes which can be filled with response data. Defaults to 1M.
+* `maxBufferLength`: Maximum buffered response length in UTF-16 code units. Defaults to 1,048,576. If the response exceeds this limit, `exec()` returns the buffered prefix.
 * `irs`: Input record separator. A separator used to distinguish between lines of the response. Defaults to `'\r\n'`.
 * `ors`: Output record separator. A separator used to execute commands (break lines on input). Defaults to `'\n'`.
 * `echoLines`: The number of lines used to cut off the response. Defaults to 1. With a value of 0, no lines are cut off.
@@ -300,7 +300,7 @@ Options:
 * `ors`: Output record separator. A separator used to execute commands (break lines on input). Defaults to '\n'.
 * `waitFor`: Wait for the given string or RegExp before returning a response. If not defined, the timeout value will be used.
 * `timeout`: A timeout used to wait for a server reply when the 'send' method is used. Defaults to 2000 (ms) or to sendTimeout ('connect' method) if set.
-* `maxBufferLength`: Maximum buffer length in bytes which can be filled with response data. Defaults to 1M.
+* `maxBufferLength`: Maximum buffered response length in UTF-16 code units. Defaults to 1,048,576. If the response exceeds this limit, `send()` and `write()` reject.
 
 ### connection.write(data, [options], [callback]) -> Promise
 
@@ -308,7 +308,7 @@ Same as `send(…)`, but `data` is sent without appending an output record separ
 
 ### connection.nextData() -> Promise
 
-Waits for and returns the next available data from the host, as a string value, either one line at a time, or the last-sent incomplete line. When the telnet session has ended, `nextData()` always returns a Promise that resolves to `null`.
+Waits for and returns the next available data from the host, as a string value, either one line at a time, or the last-sent incomplete line. After buffered data has been read and the session has ended, `nextData()` resolves to `null`. If unread data exceeds `maxBufferLength`, the queue discards new data until `nextData()` drains the queued data and reports the overflow by rejecting.
 
 ### connection.shell(callback) -> Promise
 

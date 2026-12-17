@@ -110,12 +110,15 @@ function validTerminalSize(size: number): boolean {
 }
 
 export class Telnet extends EventEmitter {
-  private dataResolver: any
+  private dataResolver: { resolve: (data: string | null) => void; reject: (error: Error) => void }
   private endEmitted = false
   private inputBuffer: string = ''
   private loginPromptReceived = false
-  private opts = Object.assign({}, defaultOptions)
-  private pendingData: (string | null)[] = []
+  private opts: ConnectOptions = Object.assign(Object.create(null), defaultOptions)
+  private pendingData: string[] = []
+  private pendingDataHead = 0
+  private pendingDataLength = 0
+  private pendingDataOverflow = false
   private response: string[] = undefined
   private socket: Socket | null = null
   private state: TelnetState = null
@@ -139,6 +142,8 @@ export class Telnet extends EventEmitter {
   }
 
   private pushNextData(data: any): void {
+    if (this.pendingDataOverflow) return
+
     if (data instanceof Buffer) {
       data = this.decoder.write(data)
       if (!data) return
@@ -146,26 +151,49 @@ export class Telnet extends EventEmitter {
     else if (data != null)
       data = data.toString()
 
-    const chunks = data ? data.split(/(?<=\r\r\n|\r?\n)/) : [data]
+    if (data != null && data.length + this.pendingDataLength > this.maxBufferLength) {
+      if (this.dataResolver) {
+        this.dataResolver.reject(new Error('nextData buffer limit exceeded'))
+        this.dataResolver = undefined
+      }
+      else
+        this.pendingDataOverflow = true
+      return
+    }
+
+    const chunks = data ? data.split(/(?<=\n)/) : [data]
 
     if (this.dataResolver) {
-      this.dataResolver(chunks[0])
+      this.dataResolver.resolve(chunks.shift())
       this.dataResolver = undefined
     }
-    else
-      this.pendingData.push(chunks[0])
 
-    if (chunks.length > 1)
-      this.pendingData.push(...chunks.slice(1))
+    for (const chunk of chunks) {
+      if (!chunk) continue
+      this.pendingData.push(chunk)
+      this.pendingDataLength += chunk.length
+    }
   }
 
   async nextData(): Promise<string | null> {
-    if (this.pendingData.length > 0)
-      return this.pendingData.splice(0, 1)[0]
-    else if (this.state === 'end')
+    if (this.pendingDataHead < this.pendingData.length) {
+      const data = this.pendingData[this.pendingDataHead]
+      this.pendingData[this.pendingDataHead++] = undefined
+      this.pendingDataLength -= data.length
+      if (this.pendingDataHead * 2 >= this.pendingData.length) {
+        this.pendingData = this.pendingData.slice(this.pendingDataHead)
+        this.pendingDataHead = 0
+      }
+      return data
+    }
+    if (this.pendingDataOverflow) {
+      this.pendingDataOverflow = false
+      throw new Error('nextData buffer limit exceeded')
+    }
+    if (this.state === 'end')
       return null
 
-    return new Promise<string>(resolve => this.dataResolver = resolve)
+    return new Promise<string>((resolve, reject) => this.dataResolver = { resolve, reject })
   }
 
   connect(opts: any): Promise<void> {
@@ -327,10 +355,11 @@ export class Telnet extends EventEmitter {
           if (execTimeout)
             clearTimeout(execTimeout)
 
-          if (!this.inputBuffer)
-            return reject(new Error('response not received'))
-
-          resolve(this.inputBuffer)
+          this.removeListener('responseready', responseHandler)
+          if (this.inputBuffer)
+            resolve(this.inputBuffer)
+          else
+            reject(new Error('response not received'))
           // Reset stored response.
           this.inputBuffer = ''
           // Set state back to 'standby' for possible telnet server push data.
@@ -363,6 +392,8 @@ export class Telnet extends EventEmitter {
             this.removeListener('responseready', responseHandler)
             this.removeListener('bufferexceeded', buffExecHandler)
 
+            this.inputBuffer = ''
+            this.state = 'standby'
             reject(new Error('response not received'))
           }, this.opts.execTimeout)
         }
@@ -394,53 +425,63 @@ export class Telnet extends EventEmitter {
       stringToRegex(this.opts)
 
       if (this.socket.writable) {
+        const socket = this.socket
+        const { sendTimeout, waitFor } = this.opts
+        const maxBufferLength = this.maxBufferLength
         let response = ''
         let sendTimer: any
+        let settled = false
+        const cleanup = (): void => {
+          settled = true
+          clearTimeout(sendTimer)
+          socket.removeListener('data', sendHandler)
+        }
         const decoder = new StringDecoder(this.opts.encoding)
         const sendHandler = (data: Buffer): void => {
           const text = decoder.write(data)
           if (!text) return
 
-          response += this.decode(text)
-
-          if (this.opts.waitFor instanceof RegExp) {
-            if (this.opts.waitFor.test(response)) {
-              if (sendTimer)
-                clearTimeout(sendTimer)
-
-              this.socket.removeListener('data', sendHandler)
-              resolve(response)
-            }
+          const decoded = this.decode(text)
+          if (response.length + decoded.length > maxBufferLength) {
+            cleanup()
+            reject(new Error('response buffer limit exceeded'))
+            return
           }
-          else if(!sendTimer) {
-            this.socket.removeListener('data', sendHandler)
+          response += decoded
+
+          if (waitFor instanceof RegExp ? search(response, waitFor) >= 0 : !sendTimer) {
+            cleanup()
             resolve(response)
           }
         }
 
-        this.socket.on('data', sendHandler)
+        socket.on('data', sendHandler)
 
         try {
-          this.socket.write(data, () => {
-            if (this.opts.sendTimeout) {
+          socket.write(data, error => {
+            if (settled) return
+            if (error) {
+              cleanup()
+              reject(error)
+              return
+            }
+            if (sendTimeout) {
               sendTimer = setTimeout(() => {
-                sendTimer = undefined
+                cleanup()
                 response += this.decode(decoder.end())
 
-                if (response === '') {
-                  this.socket.removeListener('data', sendHandler)
+                if (response.length > maxBufferLength)
+                  reject(new Error('response buffer limit exceeded'))
+                else if (response === '')
                   reject(new Error('response not received'))
-                  return
-                }
-
-                this.socket.removeListener('data', sendHandler)
-                resolve(response)
-              }, this.opts.sendTimeout)
+                else
+                  resolve(response)
+              }, sendTimeout)
             }
           })
         }
         catch (e) {
-          this.socket.removeListener('data', sendHandler)
+          cleanup()
           reject(new Error('send data failed'))
         }
       }
@@ -545,16 +586,18 @@ export class Telnet extends EventEmitter {
       }
     }
     else if (this.state === 'response') {
-      if (this.inputBuffer.length >= this.opts.maxBufferLength) {
-        this.emit('bufferexceeded')
-
-        return Buffer.from(this.inputBuffer, this.opts.encoding)
-      }
-
       const text = chunk ? this.parserDecoder.write(chunk) : ''
       if (!text) return null
 
       const stringData = this.decode(text)
+
+      const remaining = this.maxBufferLength - this.inputBuffer.length
+      if (stringData.length > remaining) {
+        this.inputBuffer += stringData.slice(0, Math.max(remaining, 0))
+        const partial = Buffer.from(this.inputBuffer, this.opts.encoding)
+        this.emit('bufferexceeded')
+        return partial
+      }
 
       this.inputBuffer += stringData
 
@@ -671,9 +714,15 @@ export class Telnet extends EventEmitter {
       typeof sock._readableState === 'object'
   }
 
+  private get maxBufferLength(): number {
+    const limit = this.opts.maxBufferLength
+    return Number.isSafeInteger(limit) && limit >= 0 ? limit : defaultOptions.maxBufferLength
+  }
+
   private decode(str: string): string {
+    const escapeSequence = /\x1B(?:\[[^a-z\x1B\r\n\u2028\u2029]*[a-z]|.)/gi
     if (this.opts.escapeHandler) {
-      str?.replace(/\x1B((\[.*?[a-z])|.)/i, seq => {
+      str?.replace(escapeSequence, seq => {
         const response = this.opts.escapeHandler(seq)
 
         if (response)
@@ -684,7 +733,7 @@ export class Telnet extends EventEmitter {
     }
 
     if (this.opts.stripControls) {
-      str = str?.replace(/\x1B((\[.*?[a-z])|.)/i, '') // Escape sequences
+      str = str?.replace(escapeSequence, '') // Escape sequences
       str = str?.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '') // All controls except tab, lf, and cr.
     }
 
