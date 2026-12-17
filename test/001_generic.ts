@@ -1,6 +1,7 @@
 import { expect } from 'chai'
 import { Telnet } from '../src'
-import { createServer, Server } from 'net'
+import { once } from 'events'
+import { AddressInfo, createServer, Server } from 'net'
 
 let connection: Telnet
 let server: Server
@@ -11,20 +12,24 @@ describe('generic', () => {
     connection = new Telnet()
     callbackCount = 0
     server = createServer(() => callbackCount++)
-    server.listen(2323, done)
+    server.listen(0, '127.0.0.1', done)
   })
 
   after(done => server.close(done))
 
-  it('connect', done => {
-    connection.connect({
-      host: '127.0.0.1',
-      port: 2323 // not using 23, as that one could require sudo
-    }).finally(() => connection.end())
+  it('connect', async () => {
+    const { address, port } = server.address() as AddressInfo
 
-    connection.on('connect', () => {
+    try {
+      await Promise.all([
+        once(server, 'connection'),
+        once(connection, 'connect'),
+        connection.connect({ host: address, port, negotiationMandatory: false })
+      ])
       expect(callbackCount).to.equal(1, 'Client did connect')
-      done()
-    })
+    }
+    finally {
+      await connection.end()
+    }
   })
 })
