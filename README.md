@@ -1,5 +1,5 @@
 [![GitHub license](https://img.shields.io/badge/License-LGPL%20v3-blue.svg)](https://github.com/mkozjak/node-telnet-client/blob/master/LICENSE)
-[![Build Status](https://travis-ci.org/mkozjak/node-telnet-client.svg?branch=master)](https://travis-ci.org/mkozjak/node-telnet-client)
+[![Tests](https://github.com/mkozjak/node-telnet-client/actions/workflows/test.yml/badge.svg)](https://github.com/mkozjak/node-telnet-client/actions/workflows/test.yml)
 [![npm](https://img.shields.io/npm/dm/telnet-client.svg?maxAge=2592000)](https://www.npmjs.com/package/telnet-client)
 [![Donate Bitcoin/Altcoins](https://img.shields.io/badge/donate-coins-blue.svg)](https://www.mariokozjak.com/donate)
 [![npm version](https://img.shields.io/npm/v/telnet-client.svg?style=flat)](https://www.npmjs.com/package/telnet-client)
@@ -79,7 +79,9 @@ connection.on('close', () => {
   console.log('connection closed')
 })
 
-connection.connect(params)
+connection.connect(params, error => {
+  if (error) console.error(error.message)
+})
 ```
 
 ### Promises
@@ -99,16 +101,12 @@ const params = {
 }
 
 connection.connect(params)
-  .then(prompt => {
-    connection.exec(cmd)
-    .then(res => {
-      console.log('promises result:', res)
-    })
-  }, error => {
-    console.log('promises reject:', error)
+  .then(() => connection.exec(cmd))
+  .then(res => {
+    console.log('promises result:', res)
   })
   .catch(error => {
-    // handle the throw (timeout)
+    console.error(error.message)
   })
 ```
 
@@ -138,7 +136,7 @@ co(function*() {
   }
 
   const res = yield connection.exec(cmd)
-  console.log('coroutine result:', const)
+  console.log('coroutine result:', res)
 })
 
 // using Promise
@@ -146,7 +144,8 @@ bluebird.coroutine(function*() {
   try {
     yield toBluebird(connection.connect(params))
   } catch (error) {
-    // handle the throw (timeout)
+    console.error(error.message)
+    return
   }
 
   let res = yield toBluebird(connection.exec(cmd))
@@ -204,7 +203,7 @@ const { Telnet } = require('telnet-client')
 const connection = new Telnet()
 ```
 
-### connection.connect(options) -> Promise
+### connection.connect(options, [callback]) -> Promise
 
 Creates a new TCP connection to the specified host, where 'options' is an object
 which can include following properties:
@@ -232,7 +231,9 @@ which can include following properties:
 * `execTimeout`: Time to wait for an `exec()` response, in milliseconds. Defaults to 2000. Set it to 0 to disable the response timer.
 * `sendTimeout`: Time to collect a `send()` or `write()` response, in milliseconds. Defaults to 2000. Set it to 0 to resolve on the first response chunk or to wait for the configured `waitFor` pattern.
 * `maxBufferLength`: Maximum buffered response length in UTF-16 code units. Defaults to 1,048,576.
-* `terminalWidth`, `terminalHeight`: When set to non-zero values, `telnet-client` will respond to the host command `IAC DO 0x18` (Terminal Type) with `IAC WILL 0x18`, and it will respond to `IAC DO 0x1F` with the given terminal width and height.
+* `terminalWidth`, `terminalHeight`: When both are integers from 1 to 65535, the client can advertise its dimensions via Telnet NAWS.
+* `terminalType`: An ASCII terminal name to advertise if the server requests it, such as `'VT100'`. Screen rendering requires a terminal emulator that understands the server's control sequences. TN3270 sessions require a TN3270 client.
+* `environment`: An object containing the names and string values the current connection may disclose to the server through Telnet NEW-ENVIRON. The client declines the option by default and never reads variables from `process.env` automatically. Supply the object in each `connect()` call that needs it.
 * `newlineReplace`: If provided, incoming line breaks will be normalized to the provided character/string of characters.
 * `escapeHandler`: An optional function that receives escape sequences (either `'0x1B'` and the next non-`[` character, or `'0x1B['` followed by every subsequent character up to and including the first ASCII letter) from the host. The function can either return `null`, which means to take no action, or a string value to be sent to the host as a response.
 * `stripControls`: If set to `true`, escape sequences and control characters (except for `\t`, `\n`, and `\r`) will be stripped from incoming data. `escapeHandler` is not affected.
@@ -245,7 +246,13 @@ which can include following properties:
 
 Prompt options and `waitFor` match string values literally. Pass a `RegExp` for pattern matching.
 
-When a shell prompt is required, `connect()` resolves after the prompt matches and rejects if the socket closes first. With `negotiationMandatory: false` or `shellPrompt: null`, await `connect()` to start sending data as soon as TCP connects. Handle rejections from `connect()` even when listening for the `error` event.
+When a shell prompt is required, `connect()` resolves after the prompt matches and rejects if the socket closes first. With `negotiationMandatory: false` or `shellPrompt: null`, await `connect()` to start sending data as soon as TCP connects. The optional error-first callback receives the same result as the promise. Event-only callers can register an `error` listener before calling `connect()`.
+
+For a service that sends data without a shell prompt, set `shellPrompt: null`, subscribe to `data` before connecting, and use `send()` or `write()` when you need to send input. The `ready` event requires a matching prompt.
+
+For automatic login with nonstandard prompts, use JavaScript regex literals such as `/login:\s*$/i` and `/Password:\s*$/i`. For a custom login exchange, set `disableLogon: true`, connect with `negotiationMandatory: false`, and match the service's prompts with `waitFor` or read them with `nextData()`.
+
+Use a separate `Telnet` instance for each simultaneous connection. Each instance holds its own socket, prompt configuration, and response buffers.
 
 #### Matching a colored shell prompt
 
@@ -269,6 +276,8 @@ disabled so the escape sequences are available when the client matches the promp
 
 Sends a string or Buffer, appends the output record separator (`ors`), and waits for the shell prompt. If the device requires CR+LF for Enter, set `ors: '\r\n'`. For an interactive confirmation, use `send()` with a `waitFor` pattern for each prompt.
 
+If output arrives but `exec()` times out, check the prompt the device prints after that command. Set a per-call `shellPrompt` if it differs from the login prompt. For services that omit a shell prompt, use `send()` with a response marker or subscribe to `data`.
+
 The optional callback parameter will be executed with an error and response when the command is finally written out and the response data has been received.
 
 If there was no error when executing the command, 'error' as the first argument to the callback will be undefined.
@@ -283,9 +292,7 @@ Options:
 * `shellPrompt`: Shell prompt that the host is using. Can be a string or an instance of RegExp. Defaults to regex `/(?:\/ )?#\s/`.
 * `loginPrompt`: Username/login prompt that the host is using. Can be a string or an instance of RegExp. Defaults to regex `/login[: ]*$/i`.
 * `failedLoginMatch`: String or regex to match if your host provides login failure messages. Defaults to undefined.
-* `timeout`: Sets the socket to timeout after the specified number of milliseconds
-of inactivity on the socket.
-* `execTimeout`: Overrides the connection’s response timeout for `exec()`.
+* `execTimeout` (alias `timeout`): Overrides the response timeout for this call. Set it to 0 to wait without a response timer.
 * `maxBufferLength`: Maximum buffered response length in UTF-16 code units. Defaults to 1,048,576. If the response exceeds this limit, `exec()` returns the buffered prefix.
 * `irs`: Input record separator. A separator used to distinguish between lines of the response. Defaults to `'\r\n'`.
 * `ors`: Output record separator. A separator used to execute commands (break lines on input). Defaults to `'\n'`.
@@ -295,9 +302,12 @@ of inactivity on the socket.
 
 Sends a string or Buffer and appends the output record separator (`ors`). Use `exec()` for commands that require automatic handling of the configured `pageSeparator`.
 
+For long responses with a known end marker, set `waitFor` to that marker and choose a `sendTimeout` and `maxBufferLength` that allow the full response to arrive.
+
+For an interactive command, await `send(command, { waitFor: firstPrompt })` before sending the first reply. Use the same pattern for each subsequent reply. Use `send('')` to send just the configured separator.
+
 Options:
 
-* `shellPrompt`: Shell prompt that the host is using. Can be a string or an instance of RegExp. Defaults to regex `/(?:\/ )?#\s/`. Use `negotiationMandatory: false` if you don't need this.<br><br>Set `shellPrompt` to `null` if you wish to use the `send(…)` or `write(…)` methods, ignoring the returned values, and instead relying on `nextData()` or `on('data'…` for feedback.
 * `ors`: Output record separator. A separator used to execute commands (break lines on input). Defaults to '\n'.
 * `waitFor`: Resolves as soon as the given literal string or RegExp matches the response. If the timeout expires or the socket closes before the match, the promise rejects.
 * `sendTimeout` (alias `timeout`): Overrides the connection’s `sendTimeout` in milliseconds. Without a `waitFor` pattern, the method returns received data when this timer expires or the socket closes. It rejects if no response arrived.

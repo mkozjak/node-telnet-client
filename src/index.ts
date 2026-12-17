@@ -2,6 +2,7 @@ import { EventEmitter } from 'events'
 import { createConnection, Socket, SocketConnectOpts } from 'net'
 import { asCallback, Callback, search, Stream } from './utils'
 import { StringDecoder } from 'string_decoder'
+import { DO, DONT, environmentResponse, NAWS, NEW_ENVIRON, Protocol, subnegotiation, TERMINAL_TYPE, WILL, WONT } from './protocol'
 
 export type TelnetState = null | 'end' | 'failedlogin' | 'getprompt' | 'login' | 'ready' | 'response' | 'standby' | 'start';
 
@@ -52,6 +53,7 @@ export interface ConnectOptions extends SendOptions {
   loginPrompt?: string | RegExp;
   maxEndWait?: number,
   negotiationMandatory?: boolean;
+  environment?: Readonly<Record<string, string>>;
   pageSeparator?: string | RegExp;
   password?: string;
   passwordPrompt?: string | RegExp;
@@ -60,6 +62,7 @@ export interface ConnectOptions extends SendOptions {
   socketConnectOptions?: SocketConnectOpts;
   stripShellPrompt?: boolean;
   terminalHeight?: number;
+  terminalType?: string;
   terminalWidth?: number;
   username?: string;
   disableLogon?: boolean;
@@ -102,9 +105,11 @@ function validTerminalSize(size: number): boolean {
 
 export class Telnet extends EventEmitter {
   private dataResolver: { resolve: (data: string | null) => void; reject: (error: Error) => void }
+  private detachSocket: (replacement?: Socket) => void
   private endEmitted = false
   private inputBuffer: string = ''
   private loginPromptReceived = false
+  private pageSeparatorEnd = 0
   private opts: ConnectOptions = Object.assign(Object.create(null), defaultOptions)
   private pendingData: string[] = []
   private pendingDataHead = 0
@@ -115,7 +120,10 @@ export class Telnet extends EventEmitter {
   private state: TelnetState = null
   private decoder: StringDecoder = null
   private parserDecoder: StringDecoder = null
-  private windowSizeNegotiated = false
+  private protocol = new Protocol()
+  private enabledOptions = new Set<number>()
+  private remoteOptions = new Set<number>()
+  private environment = new Map<string, string>()
 
   constructor() {
     super()
@@ -187,19 +195,27 @@ export class Telnet extends EventEmitter {
     return new Promise<string>((resolve, reject) => this.dataResolver = { resolve, reject })
   }
 
-  connect(opts: any = {}): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
+  connect(opts: any = {}, callback?: Callback<void>): Promise<void> {
+    const connection = new Promise<void>((resolve, reject) => {
       let connectionPending = true
       const settle = (): void => {
         connectionPending = false
         this.removeListener('failedlogin', failedLogin)
       }
-      const rejectIt = (reason: Error): void => { settle(); reject(reason) }
+      const rejectIt = (reason: Error): void => {
+        settle()
+        reject(reason)
+        if (this.listenerCount('error') > 0) this.emit('error', reason)
+      }
       const resolveIt = (): void => { settle(); resolve() }
       const failedLogin = (): void => rejectIt(new Error('Failed login'))
 
+      this.detachSocket?.(opts?.sock ?? opts?.extSock)
       Object.assign(this.opts, opts ?? {})
-      this.windowSizeNegotiated = false
+      this.protocol = new Protocol()
+      this.enabledOptions.clear()
+      this.remoteOptions.clear()
+      this.environment = new Map(Object.entries(opts?.environment ?? {}))
       this.opts.initialCtrlC = opts?.initialCtrlC ?? opts?.initialCTRLC ?? this.opts.initialCtrlC
       this.opts.extSock = opts?.sock ?? opts?.extSock
       this.inputBuffer = ''
@@ -220,9 +236,6 @@ export class Telnet extends EventEmitter {
         this.socket = this.opts.extSock
         this.state = 'ready'
         debug('Reusing the supplied socket')
-        this.emit('ready')
-
-        resolveIt()
       }
       else {
         this.socket = createConnection({
@@ -231,13 +244,14 @@ export class Telnet extends EventEmitter {
           localAddress: this.opts.localAddress,
           ...this.opts.socketConnectOptions
         }, () => {
+          if (socket !== this.socket) return
           this.state = this.opts.shellPrompt ? 'start' : 'standby'
           debug('TCP connection established')
           if (!this.opts.negotiationMandatory || !this.opts.shellPrompt) resolveIt()
           this.emit('connect')
 
-          if (this.opts.initialCtrlC === true) this.socket.write('\x03')
-          if (this.opts.initialLFCR === true) this.socket.write('\r\n')
+          if (this.opts.initialCtrlC === true) socket.write('\x03')
+          if (this.opts.initialLFCR === true) socket.write('\r\n')
         })
       }
 
@@ -246,7 +260,7 @@ export class Telnet extends EventEmitter {
 
       if (connectionPending) this.once('failedlogin', failedLogin)
 
-      socket.setTimeout(this.opts.timeout, () => {
+      const onTimeout = (): void => {
         if (socket !== this.socket && !connectionPending) return
         if (connectionPending) {
           const error = new Error('Cannot connect')
@@ -254,15 +268,14 @@ export class Telnet extends EventEmitter {
           rejectIt(error)
           socket.destroy()
 
-          if (this.listenerCount('error') > 0) this.emit('error', error)
           return
         }
 
         debug('Socket inactivity timeout')
         this.emit('timeout')
-      })
+      }
 
-      socket.on('data', data => {
+      const onData = (data: Buffer): void => {
         if (socket !== this.socket) return
         if (this.state === 'standby' || !this.opts.negotiationMandatory) {
           if (this.opts.newlineReplace) {
@@ -278,32 +291,34 @@ export class Telnet extends EventEmitter {
           debug('Shell prompt matched')
           if (connectionPending) resolveIt()
         }
-      })
+      }
 
-      socket.on('error', (error: NodeJS.ErrnoException) => {
+      const onError = (error: NodeJS.ErrnoException): void => {
         debug('Socket error' + (error.code ? ' (' + error.code + ')' : ''))
-        if (this.listenerCount('error') > 0)
-          this.emit('error', error)
-
         if (connectionPending)
           rejectIt(error)
-      })
+        else if (socket === this.socket && this.listenerCount('error') > 0)
+          this.emit('error', error)
+      }
 
       const finishInput = (): void => {
         if (this.endEmitted) return
+        if (this.state === 'start' || this.state === 'getprompt')
+          debug('Socket ended before the shell prompt matched')
         const remaining = eventDecoder.end()
         if (remaining) this.emit('data', Buffer.from(this.decode(remaining), this.opts.encoding))
 
         this.endEmitted = true
         this.emit('end')
       }
-      socket.on('end', () => {
+      const onEnd = (): void => {
         if (socket === this.socket) finishInput()
 
         if (connectionPending) rejectIt(new Error('Socket ends'))
-      })
+      }
 
-      socket.on('close', () => {
+      const onClose = (): void => {
+        detach()
         debug('Socket closed')
         if (socket === this.socket) {
           finishInput()
@@ -311,22 +326,51 @@ export class Telnet extends EventEmitter {
         }
 
         if (connectionPending) rejectIt(new Error('Socket closes'))
-      })
+      }
+
+      const detach = (): void => {
+        socket.removeListener('timeout', onTimeout)
+        socket.removeListener('data', onData)
+        socket.removeListener('error', onError)
+        socket.removeListener('end', onEnd)
+        socket.removeListener('close', onClose)
+        if (this.detachSocket === replaceSocket) this.detachSocket = undefined
+      }
+      const replaceSocket = (replacement?: Socket): void => {
+        // A replaced socket can still report errors until it closes.
+        socket.removeListener('timeout', onTimeout)
+        socket.removeListener('data', onData)
+        if (socket === replacement) detach()
+        if (connectionPending) rejectIt(new Error('Connection superseded'))
+      }
+      this.detachSocket = replaceSocket
+      socket.setTimeout?.(this.opts.timeout, onTimeout)
+      socket.on('data', onData)
+      socket.on('error', onError)
+      socket.on('end', onEnd)
+      socket.on('close', onClose)
+
+      if (this.opts.extSock) {
+        resolveIt()
+        this.emit('ready')
+      }
     })
+
+    // Callers using the error event may omit a promise or callback handler.
+    if (!callback && this.listenerCount('error') > 0) connection.catch(() => {})
+    return asCallback(connection, callback)
   }
 
-  async shell(callback?: Callback<Stream>): Promise<Stream> {
+  shell(callback?: Callback<Stream>): Promise<Stream> {
     return asCallback(new Promise(resolve => {
       resolve(new Stream(this.socket))
     }), callback)
   }
 
-  async exec(cmd: Buffer | string, opts?: ExecOptions | Callback<string>, callback?: Callback<string>): Promise<string> {
-    if (typeof opts === 'function') {
-      callback = opts
-      opts = undefined
-    }
+  exec(cmd: Buffer | string, opts?: ExecOptions | Callback<string>, callback?: Callback<string>): Promise<string> {
+    if (typeof opts === 'function') return this.exec(cmd, undefined, opts)
 
+    const { execTimeout, timeout, ...options } = opts || {}
     return asCallback(new Promise((resolve, reject) => {
       const socket = this.socket
       if (!socket?.writable)
@@ -334,7 +378,7 @@ export class Telnet extends EventEmitter {
       if (this.state === 'response')
         return reject(new Error('exec already in progress'))
 
-      Object.assign(this.opts, opts || {})
+      Object.assign(this.opts, options)
       let timer: ReturnType<typeof setTimeout>
       let settled = false
       const finish = (error?: Error, response?: string): void => {
@@ -362,12 +406,14 @@ export class Telnet extends EventEmitter {
       const onClose = (): void => finish(new Error('Socket closes'))
 
       this.inputBuffer = ''
+      this.pageSeparatorEnd = 0
       this.state = 'response'
       this.once('responseready', onResponse)
       this.once('bufferexceeded', onBufferExceeded)
       socket.once('close', onClose)
-      if (this.opts.execTimeout)
-        timer = setTimeout(() => finish(new Error('response not received')), this.opts.execTimeout)
+      const responseTimeout = execTimeout ?? timeout ?? this.opts.execTimeout
+      if (responseTimeout)
+        timer = setTimeout(() => finish(new Error('response not received')), responseTimeout)
 
       try {
         socket.write(this.appendSeparator(cmd, this.opts.ors), error => {
@@ -381,7 +427,7 @@ export class Telnet extends EventEmitter {
     }), callback)
   }
 
-  async send(data: Buffer | string, opts?: SendOptions | Callback<string>, callback?: Callback<string>): Promise<string> {
+  send(data: Buffer | string, opts?: SendOptions | Callback<string>, callback?: Callback<string>): Promise<string> {
     if (typeof opts === 'function') return this.send(data, undefined, opts)
 
     return this.write(this.appendSeparator(data, opts?.ors ?? this.opts.ors), opts, callback)
@@ -391,7 +437,7 @@ export class Telnet extends EventEmitter {
     return Buffer.isBuffer(data) ? Buffer.concat([data, Buffer.from(separator)]) : data + separator
   }
 
-  async write(data: Buffer | string, opts?: SendOptions | Callback<string>, callback?: Callback<string>): Promise<string> {
+  write(data: Buffer | string, opts?: SendOptions | Callback<string>, callback?: Callback<string>): Promise<string> {
     if (typeof opts === 'function') return this.write(data, undefined, opts)
 
     return asCallback(new Promise((resolve, reject) => {
@@ -480,17 +526,16 @@ export class Telnet extends EventEmitter {
     this.opts.terminalWidth = width
     this.opts.terminalHeight = height
 
-    if (this.windowSizeNegotiated && this.socket?.writable)
-      this.socket.write(Buffer.from(this.windowSizeResponse(), 'hex'))
+    if (this.enabledOptions.has(NAWS) && this.socket?.writable)
+      this.socket.write(this.windowSizeResponse())
   }
 
-  private windowSizeResponse(): string {
+  private windowSizeResponse(): Buffer {
     const dimensions = Buffer.alloc(4)
     dimensions.writeUInt16BE(this.opts.terminalWidth, 0)
     dimensions.writeUInt16BE(this.opts.terminalHeight, 2)
 
-    return 'fffa1f' + Array.from(dimensions, byte =>
-      byte === 255 ? 'ffff' : byte.toString(16).padStart(2, '0')).join('') + 'fff0'
+    return subnegotiation(NAWS, dimensions)
   }
 
   end(): Promise<void> {
@@ -524,8 +569,7 @@ export class Telnet extends EventEmitter {
   }
 
   parseData(chunk: Buffer, isReady?: boolean[]): Buffer {
-    if (chunk[0] === 255 && chunk[1] !== 255)
-      chunk = this.negotiate(chunk)
+    chunk = this.negotiate(chunk)
 
     if (this.state === 'start')
       this.state = 'getprompt'
@@ -587,9 +631,16 @@ export class Telnet extends EventEmitter {
 
       const promptIndex = search(this.inputBuffer, this.opts.shellPrompt)
 
-      if (promptIndex < 0 && stringData?.length > 0) {
-        if (search(stringData, this.opts.pageSeparator) >= 0)
+      if (promptIndex < 0) {
+        const pageSeparator = this.opts.pageSeparator
+        const unread = this.inputBuffer.slice(this.pageSeparatorEnd)
+        const match = pageSeparator instanceof RegExp ? new RegExp(pageSeparator).exec(unread) : null
+        const index = pageSeparator instanceof RegExp ? match?.index ?? -1 : search(unread, pageSeparator)
+        const length = match?.[0].length ?? (typeof pageSeparator === 'string' ? pageSeparator.length : 0)
+        if (index >= 0 && length > 0) {
+          this.pageSeparatorEnd += index + length
           this.socket.write(Buffer.from('20', 'hex'))
+        }
 
         return null
       }
@@ -631,56 +682,49 @@ export class Telnet extends EventEmitter {
   }
 
   negotiate(chunk: Buffer): Buffer {
-    /* info: http://tools.ietf.org/html/rfc1143#section-7
-     * Refuse to start performing and ack the start of performance
-     * DO -> WONT WILL -> DO */
-    const packetLength = chunk.length
+    return this.protocol.read(chunk,
+      (command, option) => this.negotiateOption(command, option),
+      (option, payload) => this.handleSubnegotiation(option, payload))
+  }
 
-    let negData = chunk
-    let cmdData = null
+  private negotiateOption(command: number, option: number): void {
+    if (!this.socket?.writable) return
 
-    for (let i = 0; i < packetLength; i += 3) {
-      if (chunk[i] !== 255) {
-        negData = chunk.slice(0, i)
-        cmdData = chunk.slice(i)
-        break
+    if (command === DO) {
+      const supported = (option === NAWS && validTerminalSize(this.opts.terminalWidth) &&
+        validTerminalSize(this.opts.terminalHeight)) ||
+        (option === TERMINAL_TYPE && Boolean(this.opts.terminalType)) ||
+        (option === NEW_ENVIRON && this.environment.size > 0)
+
+      if (!supported) this.socket.write(Buffer.from([255, WONT, option]))
+      else if (!this.enabledOptions.has(option)) {
+        this.enabledOptions.add(option)
+        const reply = Buffer.from([255, WILL, option])
+        this.socket.write(option === NAWS ? Buffer.concat([reply, this.windowSizeResponse()]) : reply)
       }
     }
-
-    const chunkHex = chunk.toString('hex')
-    const defaultResponse = negData.toString('hex').replace(/fd/g, 'fc').replace(/fb/g, 'fd')
-    let negResp = ''
-
-    if (validTerminalSize(this.opts.terminalWidth) && validTerminalSize(this.opts.terminalHeight)) {
-      for (let i = 0; i < negData.length * 2; i += 6) {
-        switch (chunkHex.substr(i + 2, 4)) {
-          case 'fd18':
-            negResp += 'fffb18'
-            break
-          case 'fd1f':
-            if (!this.windowSizeNegotiated) {
-              this.windowSizeNegotiated = true
-              negResp += 'fffb1f' + this.windowSizeResponse()
-            }
-            break
-          case 'fe1f':
-            if (this.windowSizeNegotiated) {
-              this.windowSizeNegotiated = false
-              negResp += 'fffc1f'
-            }
-            break
-          default:
-            negResp += defaultResponse.substr(i, 6)
-        }
+    else if (command === DONT && this.enabledOptions.delete(option))
+      this.socket.write(Buffer.from([255, WONT, option]))
+    else if (command === WILL) {
+      if (option !== 1 && option !== 3) this.socket.write(Buffer.from([255, DONT, option]))
+      else if (!this.remoteOptions.has(option)) {
+        this.remoteOptions.add(option)
+        this.socket.write(Buffer.from([255, DO, option]))
       }
     }
-    else
-      negResp = defaultResponse
+    else if (command === WONT && this.remoteOptions.delete(option))
+      this.socket.write(Buffer.from([255, DONT, option]))
+  }
 
-    if (this.socket.writable)
-      this.socket.write(Buffer.from(negResp, 'hex'))
+  private handleSubnegotiation(option: number, payload: number[]): void {
+    if (!this.socket?.writable || !this.enabledOptions.has(option) || payload[0] !== 1) return
 
-    return cmdData
+    if (option === TERMINAL_TYPE && payload.length === 1)
+      this.socket.write(subnegotiation(option, [0, ...Buffer.from(this.opts.terminalType, 'ascii')]))
+    else if (option === NEW_ENVIRON) {
+      const reply = environmentResponse(payload.slice(1), this.environment)
+      if (reply) this.socket.write(reply)
+    }
   }
 
   private static checkSocket(sock: any): boolean {

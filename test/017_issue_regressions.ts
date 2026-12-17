@@ -78,6 +78,33 @@ describe('connection prompts', () => {
     await sendChunks('login: ', '[router', '> ')
     await connected
   })
+
+  it('handles a negotiation-only chunk before receiving the prompt', async () => {
+    const { connected } = await start({ shellPrompt: 'router> ' })
+    const reply = once(peer, 'data')
+    peer.write(Buffer.from([255, 253, 31]))
+    expect((await reply)[0]).to.deep.equal(Buffer.from([255, 252, 31]))
+    await sendChunks('router> ')
+    await connected
+  })
+
+  it('sends an Enter and matches each successive interactive confirmation', async () => {
+    const { connected } = await start({ shellPrompt: null, ors: '\r\n', sendTimeout: 0 })
+    await connected
+    for (const [command, request, prompt] of [
+      ['', '\r\n', 'router> '],
+      ['reboot', 'reboot\r\n', 'Save config? [y/n]'],
+      ['n', 'n\r\n', 'Continue? [y/n]'],
+      ['y', 'y\r\n', 'Restarting']
+    ]) {
+      const received = once(peer, 'data')
+      const response = connection.send(command, { waitFor: prompt })
+      expect((await received)[0].toString()).to.equal(request)
+      const split = Math.floor(prompt.length / 2)
+      await sendChunks(prompt.slice(0, split), prompt.slice(split))
+      expect(await response).to.equal(prompt)
+    }
+  })
 })
 
 describe('command responses', () => {
@@ -88,16 +115,18 @@ describe('command responses', () => {
   beforeEach(async () => {
     connection = new Telnet()
     writes = []
-    socket = Object.assign(new Duplex({
+    socket = new Duplex({
       read(): void {},
       write(chunk: Buffer, _encoding, callback): void {
         writes.push(chunk)
-        this.emit('data', Buffer.from('look'))
-        this.emit('data', Buffer.from('[ok]\r\n/ # '))
+        if (!['paged\n', ' '].includes(chunk.toString())) {
+          this.emit('data', Buffer.from('look'))
+          this.emit('data', Buffer.from('[ok]\r\n/ # '))
+        }
         callback()
       }
-    }), { setTimeout(): void {} })
-    await connection.connect({ extSock: socket, echoLines: 0 })
+    })
+    await connection.connect({ extSock: socket, echoLines: 0, pageSeparator: /--More--/ })
   })
 
   afterEach(() => { socket.destroy() })
@@ -116,6 +145,33 @@ describe('command responses', () => {
     expect(socket.listenerCount('data')).to.equal(listeners)
   })
 
+  it('reports an unmatched waitFor through the callback alone', done => {
+    connection.send('command', { waitFor: '[missing]', timeout: 10 }, error => {
+      expect(error.message).to.equal('waitFor pattern not received')
+      setImmediate(done)
+    })
+  })
+
+  it('accepts a per-call exec timeout alias without overriding the connection default', async () => {
+    const response = connection.exec('paged', { timeout: 10 })
+    const error = await response.catch(error => error)
+    expect(error.message).to.equal('response not received')
+
+    const next = connection.exec('paged')
+    await new Promise(resolve => setTimeout(resolve, 25))
+    socket.emit('data', Buffer.from('second\r\n/ # '))
+    expect(await next).to.equal('second\n')
+  })
+
+  it('advances past split pagination markers once per page', async () => {
+    const response = connection.exec('paged', { shellPrompt: 'router> ' })
+    for (const chunk of ['page one\r\n--Mo', 're--\r\n', 'page two\r\n--', 'More--\r\n', 'page three\r\nrouter> '])
+      socket.emit('data', Buffer.from(chunk))
+
+    expect(await response).to.equal('page one\npage two\npage three\n')
+    expect(writes.map(chunk => chunk.toString())).to.deep.equal(['paged\n', ' ', ' '])
+  })
+
   it('settles pending operations when the socket closes with response timeouts disabled', async () => {
     const response = connection.write('command', { waitFor: '[missing]', sendTimeout: 0 }).catch(error => error)
     const command = connection.exec('command', { shellPrompt: '[absent]', execTimeout: 0 }).catch(error => error)
@@ -124,5 +180,32 @@ describe('command responses', () => {
     expect((await response).message).to.equal('waitFor pattern not received')
     expect((await command).message).to.equal('Socket closes')
     expect(await next).to.equal(null)
+  })
+})
+
+describe('connection errors', () => {
+  let connection: Telnet
+  let port: number
+
+  beforeEach(async () => {
+    connection = new Telnet()
+    const server = createServer().listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    port = (server.address() as AddressInfo).port
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  })
+
+  it('reports connection errors through the connect callback', async () => {
+    const error = await new Promise<NodeJS.ErrnoException>(resolve => {
+      connection.connect({ port }, resolve)
+    })
+    expect(error.code).to.equal('ECONNREFUSED')
+  })
+
+  it('reports connection errors when the caller uses only the error event', async () => {
+    const failed = once(connection, 'error')
+    connection.connect({ port })
+    const [error] = await failed
+    expect(error.code).to.equal('ECONNREFUSED')
   })
 })

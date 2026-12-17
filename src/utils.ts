@@ -5,7 +5,7 @@ export type Callback<T> = (err: any, value?: T) => void;
 
 export function asCallback<T>(promise: Promise<T>, callback?: Callback<T>): Promise<T> {
   if (typeof callback === 'function')
-    promise.then(result => callback(null, result)).catch(err => callback(err))
+    promise.then(result => callback(null, result), err => callback(err))
 
   return promise
 }
