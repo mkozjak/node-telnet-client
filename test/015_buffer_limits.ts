@@ -51,4 +51,28 @@ describe('incoming data limits', () => {
     socket.emit('data', Buffer.from('\x1b[31mdone\x1b[0m'))
     expect(await response).to.equal('done')
   })
+
+  it('accepts a response exactly at the buffer limit across multiple chunks', async () => {
+    await connection.connect({ extSock: socket, maxBufferLength: 8 })
+    const listeners = socket.listenerCount('data')
+    const response = connection.write('command', { waitFor: 'done' })
+
+    socket.emit('data', Buffer.from('1234do'))
+    socket.emit('data', Buffer.from('ne'))
+
+    expect(await response).to.equal('1234done')
+    expect(socket.listenerCount('data')).to.equal(listeners)
+  })
+
+  it('rejects a waiting nextData read on overflow and accepts the next chunk', async () => {
+    await connection.connect({ extSock: socket, negotiationMandatory: false, maxBufferLength: 4 })
+    const pending = connection.nextData()
+    socket.emit('data', Buffer.from('12345'))
+
+    const error = await pending.catch(error => error)
+    expect(error.message).to.equal('nextData buffer limit exceeded')
+
+    socket.emit('data', Buffer.from('1234'))
+    expect(await connection.nextData()).to.equal('1234')
+  })
 })
