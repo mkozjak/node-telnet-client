@@ -96,15 +96,6 @@ const defaultOptions: ConnectOptions = {
 
 Object.freeze(defaultOptions)
 
-// Convert various options which can be provided as strings into regexes.
-function stringToRegex(opts: any): void {
-  ['failedLoginMatch', 'loginPrompt', 'passwordPrompt', 'shellPrompt', 'waitFor'].forEach(key => {
-    const value = opts[key]
-
-    opts[key] = typeof value === 'string' ? new RegExp(value) : value
-  })
-}
-
 function validTerminalSize(size: number): boolean {
   return Number.isInteger(size) && size > 0 && size <= 0xffff
 }
@@ -196,20 +187,30 @@ export class Telnet extends EventEmitter {
     return new Promise<string>((resolve, reject) => this.dataResolver = { resolve, reject })
   }
 
-  connect(opts: any): Promise<void> {
+  connect(opts: any = {}): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       let connectionPending = true
-      const rejectIt = (reason: any): void => { connectionPending = false; reject(reason) }
-      const resolveIt = (): void => { connectionPending = false; resolve() }
+      const settle = (): void => {
+        connectionPending = false
+        this.removeListener('failedlogin', failedLogin)
+      }
+      const rejectIt = (reason: Error): void => { settle(); reject(reason) }
+      const resolveIt = (): void => { settle(); resolve() }
+      const failedLogin = (): void => rejectIt(new Error('Failed login'))
 
       Object.assign(this.opts, opts ?? {})
       this.windowSizeNegotiated = false
-      this.opts.initialCtrlC = opts.initialCtrlC && this.opts.initialCTRLC
-      this.opts.extSock = opts?.sock ?? this.opts.extSock
-      stringToRegex(this.opts)
+      this.opts.initialCtrlC = opts?.initialCtrlC ?? opts?.initialCTRLC ?? this.opts.initialCtrlC
+      this.opts.extSock = opts?.sock ?? opts?.extSock
+      this.inputBuffer = ''
+      this.loginPromptReceived = false
+      this.endEmitted = false
       this.decoder = new StringDecoder(this.opts.encoding)
       this.parserDecoder = new StringDecoder(this.opts.encoding)
       const eventDecoder = new StringDecoder(this.opts.encoding)
+      const debug = (message: string): void => {
+        if (this.opts.debug) console.error('[telnet-client] ' + message)
+      }
 
       // If socket is provided and in good state, just reuse it.
       if (this.opts.extSock) {
@@ -218,6 +219,7 @@ export class Telnet extends EventEmitter {
 
         this.socket = this.opts.extSock
         this.state = 'ready'
+        debug('Reusing the supplied socket')
         this.emit('ready')
 
         resolveIt()
@@ -229,99 +231,86 @@ export class Telnet extends EventEmitter {
           localAddress: this.opts.localAddress,
           ...this.opts.socketConnectOptions
         }, () => {
-          this.state = 'start'
+          this.state = this.opts.shellPrompt ? 'start' : 'standby'
+          debug('TCP connection established')
+          if (!this.opts.negotiationMandatory || !this.opts.shellPrompt) resolveIt()
           this.emit('connect')
 
           if (this.opts.initialCtrlC === true) this.socket.write('\x03')
           if (this.opts.initialLFCR === true) this.socket.write('\r\n')
-          if (!this.opts.negotiationMandatory) resolveIt()
         })
       }
 
-      this.socket.setMaxListeners(Math.max(15, this.socket.getMaxListeners()))
+      const socket = this.socket
+      socket.setMaxListeners(Math.max(15, socket.getMaxListeners()))
 
-      this.socket.setTimeout(this.opts.timeout, () => {
+      if (connectionPending) this.once('failedlogin', failedLogin)
+
+      socket.setTimeout(this.opts.timeout, () => {
+        if (socket !== this.socket && !connectionPending) return
         if (connectionPending) {
-          // If cannot connect, emit error and destroy.
-          if (this.listeners('error').length > 0)
-            this.emit('error', 'Cannot connect')
+          const error = new Error('Cannot connect')
+          debug('Connection timed out before the shell was ready')
+          rejectIt(error)
+          socket.destroy()
 
-          this.socket.destroy()
-          return reject(new Error('Cannot connect'))
+          if (this.listenerCount('error') > 0) this.emit('error', error)
+          return
         }
 
+        debug('Socket inactivity timeout')
         this.emit('timeout')
-        return reject(new Error('timeout'))
       })
 
-      this.socket.on('connect', () => {
-        if (!this.opts.shellPrompt) {
-          this.state = 'standby'
-          resolveIt()
-        }
-      })
-
-      this.socket.on('data', data => {
-        let emitted = false
-
+      socket.on('data', data => {
+        if (socket !== this.socket) return
         if (this.state === 'standby' || !this.opts.negotiationMandatory) {
           if (this.opts.newlineReplace) {
             const text = eventDecoder.write(data)
             if (text) this.emit('data', Buffer.from(this.decode(text), this.opts.encoding))
           }
           else this.emit('data', data)
-          emitted = true
         }
 
         const isReady: boolean[] = []
-        const parsedData = this.parseData(data, isReady)
-
-        if (parsedData && connectionPending && (isReady[0] || !this.opts.shellPrompt)) {
-            resolveIt()
-
-            if (!this.opts.shellPrompt && !emitted) this.emit('data', parsedData)
+        this.parseData(data, isReady)
+        if (isReady[0]) {
+          debug('Shell prompt matched')
+          if (connectionPending) resolveIt()
         }
       })
 
-      this.socket.on('error', error => {
-        if (this.listeners('error').length > 0)
+      socket.on('error', (error: NodeJS.ErrnoException) => {
+        debug('Socket error' + (error.code ? ' (' + error.code + ')' : ''))
+        if (this.listenerCount('error') > 0)
           this.emit('error', error)
 
         if (connectionPending)
           rejectIt(error)
       })
 
-      this.socket.on('end', () => {
-        if (!this.endEmitted) {
-          const remaining = eventDecoder.end()
-          if (remaining) this.emit('data', Buffer.from(this.decode(remaining), this.opts.encoding))
+      const finishInput = (): void => {
+        if (this.endEmitted) return
+        const remaining = eventDecoder.end()
+        if (remaining) this.emit('data', Buffer.from(this.decode(remaining), this.opts.encoding))
 
-          this.endEmitted = true
-          this.emit('end')
-        }
+        this.endEmitted = true
+        this.emit('end')
+      }
+      socket.on('end', () => {
+        if (socket === this.socket) finishInput()
 
-        if (connectionPending) {
-          if (this.state === 'start')
-            resolveIt()
-          else
-            rejectIt(new Error('Socket ends'))
-        }
+        if (connectionPending) rejectIt(new Error('Socket ends'))
       })
 
-      this.socket.on('close', () => {
-        this.emit('close')
-
-        if (connectionPending) {
-          if (this.state === 'start')
-            resolveIt()
-          else
-            rejectIt(new Error('Socket closes'))
+      socket.on('close', () => {
+        debug('Socket closed')
+        if (socket === this.socket) {
+          finishInput()
+          this.emit('close')
         }
-      })
 
-      this.once('failedlogin', () => {
-        if (connectionPending)
-          rejectIt(new Error('Failed login'))
+        if (connectionPending) rejectIt(new Error('Socket closes'))
       })
     })
   }
@@ -332,111 +321,110 @@ export class Telnet extends EventEmitter {
     }), callback)
   }
 
-  async exec(cmd: string, opts?: ExecOptions | Callback<string>, callback?: Callback<string>): Promise<string> {
+  async exec(cmd: Buffer | string, opts?: ExecOptions | Callback<string>, callback?: Callback<string>): Promise<string> {
     if (typeof opts === 'function') {
       callback = opts
       opts = undefined
     }
 
     return asCallback(new Promise((resolve, reject) => {
-      Object.assign(this.opts, opts || {})
-
-      cmd += this.opts.ors
-
-      if (!this.socket.writable)
+      const socket = this.socket
+      if (!socket?.writable)
         return reject(new Error('socket not writable'))
+      if (this.state === 'response')
+        return reject(new Error('exec already in progress'))
 
-      this.socket.write(cmd, () => {
-        let execTimeout: any
-        this.state = 'response'
-        this.emit('writedone')
+      Object.assign(this.opts, opts || {})
+      let timer: ReturnType<typeof setTimeout>
+      let settled = false
+      const finish = (error?: Error, response?: string): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        this.removeListener('responseready', onResponse)
+        this.removeListener('bufferexceeded', onBufferExceeded)
+        socket.removeListener('close', onClose)
 
-        const buffExecHandler = (): void => {
-          if (execTimeout)
-            clearTimeout(execTimeout)
+        this.inputBuffer = ''
+        this.response = undefined
+        this.parserDecoder = new StringDecoder(this.opts.encoding)
+        if (this.state === 'response') this.state = 'standby'
+        if (error) reject(error)
+        else resolve(response)
+      }
+      const onResponse = (): void => {
+        finish(undefined, this.response.join(this.opts.newlineReplace || '\n'))
+      }
+      const onBufferExceeded = (): void => {
+        if (this.inputBuffer) finish(undefined, this.inputBuffer)
+        else finish(new Error('response not received'))
+      }
+      const onClose = (): void => finish(new Error('Socket closes'))
 
-          this.removeListener('responseready', responseHandler)
-          if (this.inputBuffer)
-            resolve(this.inputBuffer)
-          else
-            reject(new Error('response not received'))
-          // Reset stored response.
-          this.inputBuffer = ''
-          // Set state back to 'standby' for possible telnet server push data.
-          this.state = 'standby'
-        }
+      this.inputBuffer = ''
+      this.state = 'response'
+      this.once('responseready', onResponse)
+      this.once('bufferexceeded', onBufferExceeded)
+      socket.once('close', onClose)
+      if (this.opts.execTimeout)
+        timer = setTimeout(() => finish(new Error('response not received')), this.opts.execTimeout)
 
-        const responseHandler = (): void => {
-          if (execTimeout)
-            clearTimeout(execTimeout)
-
-          if (this.response)
-            resolve(this.response.join(this.opts.newlineReplace || '\n'))
-          else
-            reject(new Error('invalid response'))
-
-          // Reset stored response.
-          this.inputBuffer = ''
-          // Set state back to 'standby' for possible telnet server push data.
-          this.state = 'standby'
-          this.removeListener('bufferexceeded', buffExecHandler)
-        }
-
-        this.once('responseready', responseHandler)
-        this.once('bufferexceeded', buffExecHandler)
-
-        if (this.opts.execTimeout) {
-          execTimeout = setTimeout(() => {
-            execTimeout = undefined
-
-            this.removeListener('responseready', responseHandler)
-            this.removeListener('bufferexceeded', buffExecHandler)
-
-            this.inputBuffer = ''
-            this.state = 'standby'
-            reject(new Error('response not received'))
-          }, this.opts.execTimeout)
-        }
-      })
+      try {
+        socket.write(this.appendSeparator(cmd, this.opts.ors), error => {
+          if (error) finish(error)
+          else this.emit('writedone')
+        })
+      }
+      catch (error) {
+        finish(error)
+      }
     }), callback)
   }
 
-  async send(data: Buffer | string, opts?: SendOptions| Callback<string>, callback?: Callback<string>): Promise<string> {
-    if (typeof opts === 'function') {
-      callback = opts
-      opts = undefined
-    }
+  async send(data: Buffer | string, opts?: SendOptions | Callback<string>, callback?: Callback<string>): Promise<string> {
+    if (typeof opts === 'function') return this.send(data, undefined, opts)
 
-    this.opts.ors = (opts as SendOptions)?.ors || this.opts.ors
-    data += this.opts.ors
-
-    return this.write(data, opts as SendOptions, callback)
+    return this.write(this.appendSeparator(data, opts?.ors ?? this.opts.ors), opts, callback)
   }
 
-  async write(data: Buffer | string, opts?: SendOptions, callback?: Callback<string>): Promise<string> {
-    if (typeof opts === 'function') {
-      callback = opts
-      opts = undefined
-    }
+  private appendSeparator(data: Buffer | string, separator: string): Buffer | string {
+    return Buffer.isBuffer(data) ? Buffer.concat([data, Buffer.from(separator)]) : data + separator
+  }
+
+  async write(data: Buffer | string, opts?: SendOptions | Callback<string>, callback?: Callback<string>): Promise<string> {
+    if (typeof opts === 'function') return this.write(data, undefined, opts)
 
     return asCallback(new Promise((resolve, reject) => {
-      Object.assign(this.opts, opts || {})
-      this.opts.waitFor = opts?.waitFor ?? opts?.waitfor ?? false
-      stringToRegex(this.opts)
-
-      if (this.socket.writable) {
-        const socket = this.socket
-        const { sendTimeout, waitFor } = this.opts
+      const { waitFor: defaultWaitFor, sendTimeout: defaultSendTimeout } = this.opts
+      const { waitFor, waitfor, sendTimeout, timeout, ...options } = opts || {}
+      Object.assign(this.opts, options)
+      const socket = this.socket
+      if (socket?.writable) {
+        const responseTimeout = sendTimeout ?? timeout ?? defaultSendTimeout
+        const pattern = waitFor ?? waitfor ?? defaultWaitFor
         const maxBufferLength = this.maxBufferLength
         let response = ''
-        let sendTimer: any
+        let sendTimer: ReturnType<typeof setTimeout>
         let settled = false
         const cleanup = (): void => {
           settled = true
           clearTimeout(sendTimer)
           socket.removeListener('data', sendHandler)
+          socket.removeListener('close', complete)
         }
         const decoder = new StringDecoder(this.opts.encoding)
+        const complete = (): void => {
+          cleanup()
+          response += this.decode(decoder.end())
+          if (response.length > maxBufferLength)
+            reject(new Error('response buffer limit exceeded'))
+          else if (pattern && search(response, pattern) < 0)
+            reject(new Error('waitFor pattern not received'))
+          else if (response === '')
+            reject(new Error('response not received'))
+          else
+            resolve(response)
+        }
         const sendHandler = (data: Buffer): void => {
           const text = decoder.write(data)
           if (!text) return
@@ -449,13 +437,14 @@ export class Telnet extends EventEmitter {
           }
           response += decoded
 
-          if (waitFor instanceof RegExp ? search(response, waitFor) >= 0 : !sendTimer) {
+          if (pattern ? search(response, pattern) >= 0 : !responseTimeout) {
             cleanup()
             resolve(response)
           }
         }
 
         socket.on('data', sendHandler)
+        socket.once('close', complete)
 
         try {
           socket.write(data, error => {
@@ -465,19 +454,8 @@ export class Telnet extends EventEmitter {
               reject(error)
               return
             }
-            if (sendTimeout) {
-              sendTimer = setTimeout(() => {
-                cleanup()
-                response += this.decode(decoder.end())
-
-                if (response.length > maxBufferLength)
-                  reject(new Error('response buffer limit exceeded'))
-                else if (response === '')
-                  reject(new Error('response not received'))
-                else
-                  resolve(response)
-              }, sendTimeout)
-            }
+            if (responseTimeout)
+              sendTimer = setTimeout(complete, responseTimeout)
           })
         }
         catch (e) {
@@ -553,26 +531,30 @@ export class Telnet extends EventEmitter {
       this.state = 'getprompt'
 
     if (this.state === 'getprompt') {
-      const stringData = chunk ? this.parserDecoder.write(chunk) : ''
-      const decodedData = this.decode(stringData)
+      if (!chunk) return chunk
+
+      const text = this.parserDecoder.write(chunk)
+      if (!text) return chunk
+
+      this.inputBuffer += this.decode(text)
+      const decodedData = this.inputBuffer
       const promptIndex = search(decodedData, this.opts.shellPrompt)
 
-      if (search(decodedData, this.opts.loginPrompt) >= 0) {
-        // Make sure we don't end up in an infinite loop.
-        if (!this.loginPromptReceived) {
-          this.state = 'login'
-          this.login('username')
-          this.loginPromptReceived = true
-        }
-      }
-      else if (search(decodedData, this.opts.passwordPrompt) >= 0) {
-        this.state = 'login'
-        this.login('password')
-      }
-      else if (search(decodedData, this.opts.failedLoginMatch) >= 0) {
+      if (search(decodedData, this.opts.failedLoginMatch) >= 0) {
+        this.inputBuffer = ''
         this.state = 'failedlogin'
         this.emit('failedlogin', decodedData)
         this.destroy().finally()
+      }
+      else if (!this.opts.disableLogon && !this.loginPromptReceived
+        && search(decodedData, this.opts.loginPrompt) >= 0) {
+        this.inputBuffer = ''
+        this.loginPromptReceived = true
+        this.login('username')
+      }
+      else if (!this.opts.disableLogon && search(decodedData, this.opts.passwordPrompt) >= 0) {
+        this.inputBuffer = ''
+        this.login('password')
       }
       else if (promptIndex >= 0) {
         const shellPrompt = this.opts.shellPrompt instanceof RegExp ?
@@ -584,6 +566,8 @@ export class Telnet extends EventEmitter {
         this.emit('ready', shellPrompt)
         isReady?.push(true)
       }
+      else if (decodedData.length > this.maxBufferLength)
+        this.inputBuffer = decodedData.slice(decodedData.length - this.maxBufferLength)
     }
     else if (this.state === 'response') {
       const text = chunk ? this.parserDecoder.write(chunk) : ''
@@ -641,12 +625,9 @@ export class Telnet extends EventEmitter {
     return chunk
   }
 
-  private login(handle: string): void {
-    if ((handle === 'username' || handle === 'password') && this.socket.writable && !this.opts.disableLogon) {
-      this.socket.write((this.opts as any)[handle] + this.opts.ors, () => {
-        this.state = 'getprompt'
-      })
-    }
+  private login(handle: 'username' | 'password'): void {
+    if (this.socket.writable)
+      this.socket.write(this.opts[handle] + this.opts.ors)
   }
 
   negotiate(chunk: Buffer): Buffer {

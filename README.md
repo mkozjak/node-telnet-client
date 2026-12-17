@@ -213,8 +213,7 @@ which can include following properties:
 * `port`: Port the client should connect to. Defaults to '23'.
 * `localAddress`: Local interface to bind for network connections. Defaults to an empty string. More information can be found [here](https://nodejs.org/api/net.html#net_socket_localaddress).
 * `socketConnectOptions`: Allows to pass an object, which can contain every property from Node's SocketConnectOpts. Defaults to an empty object. Properties defined inside this object will overwrite any of the three above properties. More information can be found [here](https://nodejs.org/dist/latest-v12.x/docs/api/net.html#net_socket_connect_options_connectlistener).
-* `timeout`: Sets the socket to timeout after the specified number of milliseconds.
-of inactivity on the socket.
+* `timeout`: Socket inactivity timeout in milliseconds. Defaults to 2000. Set it to 0 to disable the socket timeout.
 * `shellPrompt`: Shell prompt that the host is using. Can be a string or an instance of RegExp. Defaults to regex `/(?:\/ )?#\s/`. Use `negotiationMandatory: false` if you don't need this.<br><br>Set `shellPrompt` to `null` if you wish to use the `send(…)` or `write(…)` methods, ignoring the returned values, and instead relying on `nextData()` or `on('data'…` for feedback.
 * `loginPrompt`: Username/login prompt that the host is using. Can be a string or an instance of RegExp. Defaults to regex `/login[: ]*$/i`.
 * `passwordPrompt`: Password/login prompt that the host is using. Can be a string or an instance of RegExp. Defaults to regex `/Password: /i`.
@@ -229,10 +228,9 @@ of inactivity on the socket.
 * `echoLines`: The number of lines used to cut off the response. Defaults to 1. With a value of 0, no lines are cut off.
 * `stripShellPrompt`: Whether shell prompt should be excluded from the results. Defaults to true.
 * `pageSeparator`: The pattern used (and removed from final output) for breaking the number of lines on output. Defaults to '---- More'.
-* `negotiationMandatory`: Disable telnet negotiations if needed. Can be used with 'send' when telnet specification is not needed.
-Telnet client will then basically act like a simple TCP client. Defaults to true.
-* `execTimeout`: A timeout used to wait for a server reply when the 'exec' method is used. Defaults to 2000 (ms).
-* `sendTimeout`: A timeout used to wait for a server reply when the 'send' method is used. Defaults to 2000 (ms).
+* `negotiationMandatory`: Defaults to `true`. With `false`, `connect()` resolves as soon as the TCP connection opens. The client can still handle Telnet negotiation and emit `ready` if it finds the configured shell prompt.
+* `execTimeout`: Time to wait for an `exec()` response, in milliseconds. Defaults to 2000. Set it to 0 to disable the response timer.
+* `sendTimeout`: Time to collect a `send()` or `write()` response, in milliseconds. Defaults to 2000. Set it to 0 to resolve on the first response chunk or to wait for the configured `waitFor` pattern.
 * `maxBufferLength`: Maximum buffered response length in UTF-16 code units. Defaults to 1,048,576.
 * `terminalWidth`, `terminalHeight`: When set to non-zero values, `telnet-client` will respond to the host command `IAC DO 0x18` (Terminal Type) with `IAC WILL 0x18`, and it will respond to `IAC DO 0x1F` with the given terminal width and height.
 * `newlineReplace`: If provided, incoming line breaks will be normalized to the provided character/string of characters.
@@ -243,8 +241,11 @@ Telnet client will then basically act like a simple TCP client. Defaults to true
 
 * `disableLogon`: If set to `true`, the library will not try to login into to the host automatically. This is set to `false` by default. 
 
-Resolves once the connection is ready (analogous to the ```ready``` event).
-Rejects if the timeout is hit.
+* `debug`: Logs connection lifecycle events to stderr. Defaults to `false`.
+
+Prompt options and `waitFor` match string values literally. Pass a `RegExp` for pattern matching.
+
+When a shell prompt is required, `connect()` resolves after the prompt matches and rejects if the socket closes first. With `negotiationMandatory: false` or `shellPrompt: null`, await `connect()` to start sending data as soon as TCP connects. Handle rejections from `connect()` even when listening for the `error` event.
 
 #### Matching a colored shell prompt
 
@@ -266,7 +267,7 @@ disabled so the escape sequences are available when the client matches the promp
 
 ### connection.exec(data, [options], [callback]) -> Promise
 
-Sends data on the socket (should be a compatible remote host's command if sane information is wanted).
+Sends a string or Buffer, appends the output record separator (`ors`), and waits for the shell prompt. If the device requires CR+LF for Enter, set `ors: '\r\n'`. For an interactive confirmation, use `send()` with a `waitFor` pattern for each prompt.
 
 The optional callback parameter will be executed with an error and response when the command is finally written out and the response data has been received.
 
@@ -284,7 +285,7 @@ Options:
 * `failedLoginMatch`: String or regex to match if your host provides login failure messages. Defaults to undefined.
 * `timeout`: Sets the socket to timeout after the specified number of milliseconds
 of inactivity on the socket.
-* `execTimeout`: A timeout used to wait for a server reply when this method is used. Defaults to 'undefined'.
+* `execTimeout`: Overrides the connection’s response timeout for `exec()`.
 * `maxBufferLength`: Maximum buffered response length in UTF-16 code units. Defaults to 1,048,576. If the response exceeds this limit, `exec()` returns the buffered prefix.
 * `irs`: Input record separator. A separator used to distinguish between lines of the response. Defaults to `'\r\n'`.
 * `ors`: Output record separator. A separator used to execute commands (break lines on input). Defaults to `'\n'`.
@@ -292,14 +293,14 @@ of inactivity on the socket.
 
 ### connection.send(data, [options], [callback]) -> Promise
 
-Sends data on the socket without requiring telnet negotiations.
+Sends a string or Buffer and appends the output record separator (`ors`). Use `exec()` for commands that require automatic handling of the configured `pageSeparator`.
 
 Options:
 
 * `shellPrompt`: Shell prompt that the host is using. Can be a string or an instance of RegExp. Defaults to regex `/(?:\/ )?#\s/`. Use `negotiationMandatory: false` if you don't need this.<br><br>Set `shellPrompt` to `null` if you wish to use the `send(…)` or `write(…)` methods, ignoring the returned values, and instead relying on `nextData()` or `on('data'…` for feedback.
 * `ors`: Output record separator. A separator used to execute commands (break lines on input). Defaults to '\n'.
-* `waitFor`: Wait for the given string or RegExp before returning a response. If not defined, the timeout value will be used.
-* `timeout`: A timeout used to wait for a server reply when the 'send' method is used. Defaults to 2000 (ms) or to sendTimeout ('connect' method) if set.
+* `waitFor`: Resolves as soon as the given literal string or RegExp matches the response. If the timeout expires or the socket closes before the match, the promise rejects.
+* `sendTimeout` (alias `timeout`): Overrides the connection’s `sendTimeout` in milliseconds. Without a `waitFor` pattern, the method returns received data when this timer expires or the socket closes. It rejects if no response arrived.
 * `maxBufferLength`: Maximum buffered response length in UTF-16 code units. Defaults to 1,048,576. If the response exceeds this limit, `send()` and `write()` reject.
 
 ### connection.write(data, [options], [callback]) -> Promise
@@ -362,7 +363,7 @@ Emitted when an error occurs. The 'close' event will be called directly followin
 
 ### Event: 'end'
 
-Emitted when the other end of the socket (remote host) sends a FIN packet.
+Emitted when the input ends or the socket closes.
 
 ### Event: 'close'
 
